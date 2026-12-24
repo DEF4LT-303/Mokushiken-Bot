@@ -23,7 +23,8 @@ export async function execute(interaction) {
           '• `/top [sort_by] [limit]` — List top processes sorted by CPU or Memory.\n' +
           '• `/disk` — View all mounted drives, file systems, and remaining space.\n' +
           '• `/network` — Network adapters, IP addresses, and data transferred.\n' +
-          '• `/docker` — List Docker containers, state, and images.',
+          '• `/docker` — List Docker containers, state, and images.\n' +
+          '• `/pm2` — List PM2 processes, CPU, memory, uptime, and restarts.',
         inline: false,
       },
       {

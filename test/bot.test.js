@@ -91,6 +91,7 @@ async function runTests() {
     getDetailedNetwork,
     getTopProcesses,
     getDockerInfo,
+    getPm2Stats,
   } = await import('../src/services/systemService.js');
 
   const stats = await getSystemStats();
@@ -99,7 +100,13 @@ async function runTests() {
   assert.ok(typeof stats.memory.percent === 'number', 'Memory percent should be number');
   assert.ok(typeof stats.disk.percent === 'number', 'Disk percent should be number');
   assert.ok(typeof stats.network.rxSec === 'number', 'Network rxSec should be number');
+  assert.ok('available' in stats.pm2, 'Stats should contain pm2 status');
   console.log('  ✅ getSystemStats passed.');
+
+  const pm2 = await getPm2Stats();
+  assert.ok('available' in pm2, 'getPm2Stats should return available flag');
+  assert.ok(Array.isArray(pm2.processes), 'getPm2Stats should return processes array');
+  console.log(`  ✅ getPm2Stats passed (PM2 available: ${pm2.available}).`);
 
   const disks = await getDetailedDisks();
   assert.ok(Array.isArray(disks), 'Disks should be array');
@@ -127,7 +134,67 @@ async function runTests() {
     buildDiskEmbed,
     buildNetworkEmbed,
     buildDockerEmbed,
+    buildPm2Embed,
+    getPm2StatusEmoji,
+    formatPm2Process,
+    getPm2FieldTitle,
+    formatPm2Summary,
   } = await import('../src/services/embedBuilder.js');
+
+  // Test PM2 formatting helpers
+  assert.strictEqual(getPm2StatusEmoji('online'), '🟢');
+  assert.strictEqual(getPm2StatusEmoji('stopped'), '🔴');
+  assert.strictEqual(getPm2StatusEmoji('errored'), '🔴');
+  assert.strictEqual(getPm2StatusEmoji('restarting'), '🟡');
+  assert.strictEqual(getPm2StatusEmoji('stopping'), '🟠');
+  assert.strictEqual(getPm2StatusEmoji('other'), '⚪');
+
+  const mockProcOnline = {
+    id: 0,
+    name: 'api-server',
+    status: 'online',
+    cpu: 1.2,
+    memory: 134639616,
+    uptimeSeconds: 483240,
+    restarts: 0,
+  };
+  const onlineLine = formatPm2Process(mockProcOnline, 14);
+  assert.ok(onlineLine.includes('🟢'), 'Online process should have green emoji');
+  assert.ok(onlineLine.includes('api-server'), 'Process name should be included');
+  assert.ok(onlineLine.includes('[#0]'), 'Process ID should be included');
+  assert.ok(onlineLine.includes('CPU: `1.2%`'), 'CPU should be formatted');
+  assert.ok(onlineLine.includes('RAM: `128.4 MB`'), 'Memory should be formatted');
+
+  const mockProcStopped = {
+    id: 1,
+    name: 'worker-queue',
+    status: 'stopped',
+    cpu: 0,
+    memory: 0,
+    uptimeSeconds: 0,
+    restarts: 4,
+  };
+  const stoppedLine = formatPm2Process(mockProcStopped, 14);
+  assert.ok(stoppedLine.includes('🔴'), 'Stopped process should have red emoji');
+  assert.ok(stoppedLine.includes('Status: `stopped`'), 'Status should be stopped');
+  assert.ok(stoppedLine.includes('Restarts: `4`'), 'Restarts count should be shown');
+
+  const mockPm2Data = {
+    available: true,
+    processes: [mockProcOnline, mockProcStopped],
+  };
+  const title = getPm2FieldTitle(mockPm2Data);
+  assert.strictEqual(title, '🔄 PM2 Servers (1/2 Online)');
+
+  const summary = formatPm2Summary(mockPm2Data);
+  assert.ok(summary.includes('api-server'));
+  assert.ok(summary.includes('worker-queue'));
+
+  const emptyTitle = getPm2FieldTitle({ available: true, processes: [] });
+  assert.strictEqual(emptyTitle, '🔄 PM2 Servers (0 Apps)');
+
+  const inactiveSummary = formatPm2Summary({ available: false, processes: [] });
+  assert.strictEqual(inactiveSummary, '⚠️ PM2 is inactive or not found.');
 
   const monitorEmbed = buildMonitorEmbed(stats, 42, 'https://example.com/avatar.png');
   assert.ok(monitorEmbed.data.title.includes('VPS Monitor'), 'Title check');
@@ -145,9 +212,25 @@ async function runTests() {
   assert.strictEqual(storageField.name, '💾 Storage Distribution', 'Storage field name must not contain drive letter');
   assert.ok(!storageField.value.includes('Filesystem:'), 'Storage field must not contain filesystem line');
 
+  // Verify PM2 field in monitor embed with mock data
+  const statsWithPm2 = { ...stats, pm2: mockPm2Data };
+  const monitorWithPm2 = buildMonitorEmbed(statsWithPm2, 42);
+  const pm2Field = monitorWithPm2.data.fields.find((f) => f.name.includes('PM2'));
+  assert.ok(pm2Field, 'PM2 field must exist in monitor embed');
+  assert.strictEqual(pm2Field.name, '🔄 PM2 Servers (1/2 Online)');
+  assert.ok(pm2Field.value.includes('api-server'));
+  assert.ok(pm2Field.value.includes('worker-queue'));
+
   const statusEmbed = buildStatusSnapshotEmbed(stats, 42, 'https://example.com/avatar.png');
   assert.ok(statusEmbed.data.title.includes('System Snapshot'), 'Status embed check');
   assert.strictEqual(statusEmbed.data.thumbnail.url, 'https://example.com/avatar.png');
+
+  // Verify PM2 field in status embed with mock data
+  const statusWithPm2 = buildStatusSnapshotEmbed(statsWithPm2, 42);
+  const statusPm2Field = statusWithPm2.data.fields.find((f) => f.name.includes('PM2'));
+  assert.ok(statusPm2Field, 'PM2 field must exist in status embed');
+  assert.strictEqual(statusPm2Field.name, '🔄 PM2 Servers (1/2 Online)');
+  assert.ok(statusPm2Field.value.includes('api-server'));
 
   const topEmbed = buildTopProcessesEmbed(stats.serverName, procs, 'cpu');
   assert.ok(topEmbed.data.title.includes('Top Processes'), 'Top embed check');
@@ -160,6 +243,14 @@ async function runTests() {
 
   const dockerEmbed = buildDockerEmbed(stats.serverName, docker);
   assert.ok(dockerEmbed.data.title.includes('Docker Containers'), 'Docker embed check');
+
+  const pm2Embed = buildPm2Embed(stats.serverName, mockPm2Data);
+  assert.ok(pm2Embed.data.title.includes('PM2 Process Manager'), 'PM2 embed check');
+  assert.strictEqual(pm2Embed.data.fields.length, 2, 'PM2 embed should have 2 process fields');
+  assert.ok(pm2Embed.data.description.includes('**Total Apps:** `2`'));
+
+  const pm2InactiveEmbed = buildPm2Embed(stats.serverName, { available: false, processes: [] });
+  assert.ok(pm2InactiveEmbed.data.description.includes('not installed'));
   console.log('  ✅ EmbedBuilder passed.');
 
   // 4b. Test Presence Function

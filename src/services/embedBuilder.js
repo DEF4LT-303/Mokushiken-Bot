@@ -7,6 +7,78 @@ import {
   getHealthStatus,
 } from '../utils/formatters.js';
 
+export function getPm2StatusEmoji(status) {
+  switch (status?.toLowerCase()) {
+    case 'online':
+      return '🟢';
+    case 'restarting':
+    case 'launching':
+      return '🟡';
+    case 'stopping':
+      return '🟠';
+    case 'stopped':
+    case 'errored':
+      return '🔴';
+    default:
+      return '⚪';
+  }
+}
+
+export function formatPm2Process(proc, namePad = 16) {
+  const emoji = getPm2StatusEmoji(proc.status);
+  const rawName = proc.name || 'unnamed';
+  const paddedName =
+    rawName.length > namePad
+      ? `${rawName.slice(0, namePad - 1)}…`
+      : rawName.padEnd(namePad);
+  const idStr = `[#${proc.id ?? 0}]`;
+
+  if (proc.status === 'online') {
+    const cpuStr = `${(proc.cpu || 0).toFixed(1)}%`;
+    const memStr = formatBytes(proc.memory || 0);
+    const upStr = formatDuration(proc.uptimeSeconds || 0);
+    const restartStr = proc.restarts > 0 ? ` (↺${proc.restarts})` : '';
+    return `• ${emoji} \`${paddedName}\` ${idStr} • CPU: \`${cpuStr}\` | RAM: \`${memStr}\` | Up: \`${upStr}\`${restartStr}`;
+  }
+
+  return `• ${emoji} \`${paddedName}\` ${idStr} • Status: \`${proc.status}\` | Restarts: \`${proc.restarts || 0}\``;
+}
+
+export function getPm2FieldTitle(pm2Data) {
+  if (!pm2Data || !pm2Data.available) {
+    return '🔄 PM2 Servers';
+  }
+  const processes = pm2Data.processes || [];
+  if (processes.length === 0) {
+    return '🔄 PM2 Servers (0 Apps)';
+  }
+  const onlineCount = processes.filter((p) => p.status === 'online').length;
+  return `🔄 PM2 Servers (${onlineCount}/${processes.length} Online)`;
+}
+
+export function formatPm2Summary(pm2Data, maxProcesses = 10) {
+  if (!pm2Data || !pm2Data.available) {
+    return '⚠️ PM2 is inactive or not found.';
+  }
+
+  const processes = pm2Data.processes || [];
+  if (processes.length === 0) {
+    return '• No managed PM2 processes found.';
+  }
+
+  const longestName = Math.max(...processes.map((p) => (p.name || '').length), 10);
+  const namePad = Math.min(Math.max(longestName, 12), 18);
+
+  const displayed = processes.slice(0, maxProcesses);
+  const lines = displayed.map((p) => formatPm2Process(p, namePad));
+
+  if (processes.length > maxProcesses) {
+    lines.push(`*...and ${processes.length - maxProcesses} more processes*`);
+  }
+
+  return lines.join('\n');
+}
+
 /**
  * Builds the primary live VPS monitoring embed with clean, high-signal metrics.
  */
@@ -96,6 +168,11 @@ export function buildMonitorEmbed(stats, botPing = null, botAvatarUrl = null) {
       inline: false,
     },
     {
+      name: getPm2FieldTitle(stats.pm2),
+      value: formatPm2Summary(stats.pm2),
+      inline: false,
+    },
+    {
       name: `🌐 Network Bandwidth (${stats.network.primaryIface})`,
       value:
         `• **Transfer Rates:** ⬇️ \`${formatBitrate(stats.network.rxSec)}\` | ⬆️ \`${formatBitrate(stats.network.txSec)}\`\n` +
@@ -173,6 +250,11 @@ export function buildStatusSnapshotEmbed(stats, botPing = null, botAvatarUrl = n
         `Used: **${formatBytes(stats.disk.used)}** / **${formatBytes(stats.disk.total)}**\n` +
         `Free: **${formatBytes(stats.disk.free)}**`,
       inline: true,
+    },
+    {
+      name: getPm2FieldTitle(stats.pm2),
+      value: formatPm2Summary(stats.pm2),
+      inline: false,
     },
     {
       name: '🌐 Network Transfer',
@@ -307,6 +389,78 @@ export function buildDockerEmbed(serverName, dockerInfo) {
       value: `• **Image:** \`${c.image}\`\n` +
         `• **State:** **${c.state}**\n` +
         `• **Status:** \`${c.status}\``,
+      inline: false,
+    });
+  }
+
+  return embed;
+}
+
+/**
+ * Builds the /pm2 dedicated process list embed.
+ */
+export function buildPm2Embed(serverName, pm2Info) {
+  const embed = new EmbedBuilder()
+    .setTitle(`🔄 PM2 Process Manager: ${serverName}`)
+    .setColor(0x2ecc71)
+    .setTimestamp();
+
+  if (!pm2Info || !pm2Info.available) {
+    embed
+      .setColor(0xe74c3c)
+      .setDescription('⚠️ PM2 is not installed or the PM2 daemon is not running.');
+    return embed;
+  }
+
+  const processes = pm2Info.processes || [];
+  if (processes.length === 0) {
+    embed.setDescription('No PM2 processes are currently managed.');
+    return embed;
+  }
+
+  const onlineCount = processes.filter((p) => p.status === 'online').length;
+  const offlineCount = processes.length - onlineCount;
+  const embedColor =
+    offlineCount === 0 ? 0x2ecc71 : onlineCount > 0 ? 0xf1c40f : 0xe74c3c;
+
+  embed
+    .setColor(embedColor)
+    .setDescription(
+      `**Total Apps:** \`${processes.length}\` • **Online:** \`${onlineCount}\` • **Stopped/Errored:** \`${offlineCount}\``
+    );
+
+  const maxFields = 24;
+  const displayed = processes.slice(0, maxFields);
+
+  for (const p of displayed) {
+    const emoji = getPm2StatusEmoji(p.status);
+    const isOnline = p.status === 'online';
+    const pidText = p.pid ? `pid: ${p.pid}` : 'pid: N/A';
+    const modeText = p.mode ? `• **Mode:** \`${p.mode}\`` : '';
+    const instancesText = p.instances > 1 ? ` (${p.instances} instances)` : '';
+
+    let details = `• **Status:** **${p.status}** ${modeText}${instancesText}\n`;
+    if (isOnline) {
+      details +=
+        `• **CPU:** \`${(p.cpu || 0).toFixed(1)}%\` • **Memory:** \`${formatBytes(p.memory || 0)}\`\n` +
+        `• **Uptime:** \`${formatDuration(p.uptimeSeconds || 0)}\` • **Restarts:** \`${p.restarts || 0}\``;
+    } else {
+      details +=
+        `• **Restarts:** \`${p.restarts || 0}\`\n` +
+        `• **Memory:** \`${formatBytes(p.memory || 0)}\``;
+    }
+
+    embed.addFields({
+      name: `${emoji} ${p.name} (id: ${p.id ?? 0}, ${pidText})`,
+      value: details,
+      inline: false,
+    });
+  }
+
+  if (processes.length > maxFields) {
+    embed.addFields({
+      name: '⚠️ More Processes',
+      value: `*...and ${processes.length - maxFields} more processes not shown.*`,
       inline: false,
     });
   }
