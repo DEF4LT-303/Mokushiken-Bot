@@ -6,6 +6,7 @@ import {
   generateProgressBar,
   getHealthStatus,
 } from '../utils/formatters.js';
+import { config } from '../config.js';
 
 export function getPm2StatusEmoji(status) {
   switch (status?.toLowerCase()) {
@@ -24,24 +25,96 @@ export function getPm2StatusEmoji(status) {
   }
 }
 
-export function formatPm2Process(proc, namePad = 16) {
-  const emoji = getPm2StatusEmoji(proc.status);
-  const rawName = proc.name || 'unnamed';
-  const paddedName =
-    rawName.length > namePad
-      ? `${rawName.slice(0, namePad - 1)}…`
-      : rawName.padEnd(namePad);
-  const idStr = `[#${proc.id ?? 0}]`;
+// Widths are kept to about 36 columns so tables do not wrap on mobile
+const FIELD_LIMIT = 1024;
+
+function fitName(name, width) {
+  const clean = String(name || 'unnamed').replace(/`/g, "'");
+  return clean.length > width ? `${clean.slice(0, width - 1)}…` : clean.padEnd(width);
+}
+
+function shortBytes(bytes) {
+  if (bytes === null || bytes === undefined) return '-';
+  const units = ['B', 'K', 'M', 'G', 'T'];
+  let value = bytes;
+  let i = 0;
+  while (value >= 1000 && i < units.length - 1) {
+    value /= 1024;
+    i++;
+  }
+  return `${value < 10 && i > 0 ? value.toFixed(1) : Math.round(value)}${units[i]}`;
+}
+
+function shortDuration(seconds) {
+  return formatDuration(seconds).split(' ')[0];
+}
+
+function shortCount(n) {
+  if (n === null || n === undefined) return '-';
+  return n >= 10000 ? `${Math.round(n / 1000)}k` : String(n);
+}
+
+/**
+ * Wraps rows in a code block, dropping rows that would exceed the character limit.
+ */
+function codeTable(header, rows, limit = FIELD_LIMIT) {
+  const build = (shown) => {
+    const hidden = rows.length - shown;
+    const lines = [header, ...rows.slice(0, shown)];
+    if (hidden > 0) lines.push(`  …and ${hidden} more`);
+    return `\`\`\`\n${lines.join('\n')}\n\`\`\``;
+  };
+  let shown = rows.length;
+  while (shown > 0 && build(shown).length > limit) shown--;
+  return build(shown);
+}
+
+function getPm2Symbol(status) {
+  switch (status?.toLowerCase()) {
+    case 'online':
+      return '●';
+    case 'restarting':
+    case 'launching':
+    case 'stopping':
+      return '◐';
+    case 'errored':
+      return '✖';
+    default:
+      return '○';
+  }
+}
+
+const PM2_HEADER = `  ${'NAME'.padEnd(13)} ${'CPU'.padStart(4)} ${'MEM'.padStart(5)} ${'UP'.padStart(4)} ${'↺'.padStart(3)}`;
+
+export function formatPm2Process(proc, nameWidth = 13) {
+  const prefix = `${getPm2Symbol(proc.status)} ${fitName(proc.name, nameWidth)}`;
+  const restarts = shortCount(proc.restarts || 0).padStart(3);
 
   if (proc.status === 'online') {
-    const cpuStr = `${(proc.cpu || 0).toFixed(1)}%`;
-    const memStr = formatBytes(proc.memory || 0);
-    const upStr = formatDuration(proc.uptimeSeconds || 0);
-    const restartStr = proc.restarts > 0 ? ` (↺${proc.restarts})` : '';
-    return `• ${emoji} \`${paddedName}\` ${idStr} • CPU: \`${cpuStr}\` | RAM: \`${memStr}\` | Up: \`${upStr}\`${restartStr}`;
+    const cpu = `${Math.round(proc.cpu || 0)}%`.padStart(4);
+    const mem = shortBytes(proc.memory || 0).padStart(5);
+    const up = shortDuration(proc.uptimeSeconds || 0).padStart(4);
+    return `${prefix} ${cpu} ${mem} ${up} ${restarts}`;
   }
 
-  return `• ${emoji} \`${paddedName}\` ${idStr} • Status: \`${proc.status}\` | Restarts: \`${proc.restarts || 0}\``;
+  return `${prefix} ${String(proc.status).padEnd(15)} ${restarts}`;
+}
+
+// Problem processes come first so truncation never hides them
+function sortProcesses(processes) {
+  return [...processes].sort(
+    (a, b) => Number(a.status === 'online') - Number(b.status === 'online')
+  );
+}
+
+function downLine(processes) {
+  const down = processes.filter((p) => p.status !== 'online');
+  if (down.length === 0) return '';
+  const listed = down
+    .slice(0, 5)
+    .map((p) => `${getPm2StatusEmoji(p.status)} **${String(p.name).slice(0, 30)}** ${p.status}`)
+    .join(' · ');
+  return down.length > 5 ? `${listed} · +${down.length - 5} more` : listed;
 }
 
 export function getPm2FieldTitle(pm2Data) {
@@ -56,7 +129,7 @@ export function getPm2FieldTitle(pm2Data) {
   return `🔄 PM2 Servers (${onlineCount}/${processes.length} Online)`;
 }
 
-export function formatPm2Summary(pm2Data, maxProcesses = 10) {
+export function formatPm2Summary(pm2Data) {
   if (!pm2Data || !pm2Data.available) {
     return '⚠️ PM2 is inactive or not found.';
   }
@@ -66,214 +139,180 @@ export function formatPm2Summary(pm2Data, maxProcesses = 10) {
     return '• No managed PM2 processes found.';
   }
 
-  const longestName = Math.max(...processes.map((p) => (p.name || '').length), 10);
-  const namePad = Math.min(Math.max(longestName, 12), 18);
+  const warning = downLine(processes);
+  const rows = sortProcesses(processes).map((p) => formatPm2Process(p));
+  const table = codeTable(PM2_HEADER, rows, FIELD_LIMIT - (warning ? warning.length + 1 : 0));
+  return warning ? `${warning}\n${table}` : table;
+}
 
-  const displayed = processes.slice(0, maxProcesses);
-  const lines = displayed.map((p) => formatPm2Process(p, namePad));
+export function getDatabaseFieldTitle(dbData) {
+  const engines = dbData?.engines || [];
+  const online = engines.filter((e) => e.online).length;
+  return `🗄️ Databases (${online}/${engines.length} Online)`;
+}
 
-  if (processes.length > maxProcesses) {
-    lines.push(`*...and ${processes.length - maxProcesses} more processes*`);
+export function formatDatabaseSummary(dbData, limit = FIELD_LIMIT) {
+  const header = `  ${'NAME'.padEnd(20)} ${'SIZE'.padStart(6)} ${'CONN'.padStart(4)}`;
+  const rows = [];
+
+  for (const engine of dbData?.engines || []) {
+    if (!engine.online) {
+      rows.push(`✖ ${engine.label}: ${engine.error}`);
+      continue;
+    }
+    const clients = engine.clients === null || engine.clients === undefined ? '' : ` · ${engine.clients} conn`;
+    rows.push(`● ${engine.label} ${engine.version}${engine.engine === 'redis' ? '' : clients}`);
+
+    if (engine.engine === 'redis') {
+      rows.push(`  ${shortBytes(engine.memory)} used · ${shortCount(engine.keys)} keys${clients}`);
+      continue;
+    }
+    if (engine.databases.length === 0) {
+      rows.push('  (no matching databases)');
+    }
+    for (const db of engine.databases) {
+      rows.push(
+        `  ${fitName(db.name, 20)} ${shortBytes(db.size).padStart(6)} ${shortCount(db.connections).padStart(4)}`
+      );
+    }
   }
 
-  return lines.join('\n');
+  return codeTable(header, rows, limit);
+}
+
+function meter(label, percent, detail = '') {
+  const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+  const filled = Math.round(clamped / 10);
+  const bar = '█'.repeat(filled) + '░'.repeat(10 - filled);
+  return `${label.padEnd(4)} ${bar} ${`${Math.round(clamped)}%`.padStart(4)} ${detail}`.trimEnd();
+}
+
+function formatResources(stats) {
+  const usage = (used, total) => `${shortBytes(used)}/${shortBytes(total)}`;
+  const lines = [
+    meter('CPU', stats.cpu.usagePercent),
+    meter('RAM', stats.memory.percent, usage(stats.memory.used, stats.memory.total)),
+  ];
+  if (stats.memory.swapTotal > 0) {
+    lines.push(meter('SWAP', stats.memory.swapPercent, usage(stats.memory.swapUsed, stats.memory.swapTotal)));
+  }
+  lines.push(meter('DISK', stats.disk.percent, usage(stats.disk.used, stats.disk.total)));
+
+  const cores = (stats.cpu.perCore || []).slice(0, 32);
+  if (cores.length > 1) {
+    const levels = '▁▂▃▄▅▆▇█';
+    const spark = cores
+      .map((load) => levels[Math.min(7, Math.max(0, Math.floor((load / 100) * 8)))])
+      .join('');
+    lines.push('', `Cores ${spark}`);
+  }
+
+  return `\`\`\`\n${lines.join('\n')}\n\`\`\``;
+}
+
+function formatNetwork(network) {
+  return (
+    `**Now** ⬇️ \`${formatBitrate(network.rxSec)}\` ⬆️ \`${formatBitrate(network.txSec)}\`\n` +
+    `**Total** ⬇️ \`${formatBytes(network.totalRxBytes)}\` ⬆️ \`${formatBytes(network.totalTxBytes)}\``
+  );
 }
 
 /**
- * Builds the primary live VPS monitoring embed with clean, high-signal metrics.
+ * Shared layout for the live monitor and the /status snapshot.
  */
-export function buildMonitorEmbed(stats, botPing = null, botAvatarUrl = null) {
+function buildOverviewEmbed(title, stats, botPing, botAvatarUrl) {
   const health = getHealthStatus(
     stats.cpu.usagePercent,
     stats.memory.percent,
     stats.disk.percent
   );
-
-  // Format clean load bars for individual cores
-  let coreBarsText = '';
-  if (Array.isArray(stats.cpu.perCore) && stats.cpu.perCore.length > 0) {
-    const cores = stats.cpu.perCore.slice(0, 8);
-    if (cores.length <= 4) {
-      coreBarsText = cores
-        .map((load, idx) => `\`Core ${idx}:\` ${generateProgressBar(load, 8)}`)
-        .join('\n');
-    } else {
-      const pairs = [];
-      for (let i = 0; i < cores.length; i += 2) {
-        if (i + 1 < cores.length) {
-          pairs.push(
-            `\`C${i}:\` ${generateProgressBar(cores[i], 6)}  \`C${i + 1}:\` ${generateProgressBar(cores[i + 1], 6)}`
-          );
-        } else {
-          pairs.push(`\`C${i}:\` ${generateProgressBar(cores[i], 6)}`);
-        }
-      }
-      coreBarsText = pairs.join('\n');
-    }
-  }
-
   const pingDisplay =
-    botPing !== null && botPing >= 0 ? `${Math.round(botPing)}ms` : 'Healthy';
+    botPing !== null && botPing >= 0 ? `${Math.round(botPing)}ms` : 'n/a';
 
   const embed = new EmbedBuilder()
-    .setTitle(`🖥️ VPS Monitor • ${stats.serverName}`)
+    .setTitle(title)
     .setColor(health.color)
     .setDescription(
-      `📍 **Host:** \`${stats.os.hostname}\` • **Hardware:** \`${stats.hardware.model}\`\n` +
-      `🏷️ **OS:** \`${stats.os.distro} ${stats.os.release} (${stats.os.arch})\` • **Kernel:** \`${stats.os.kernel}\``
+      `${health.emoji} **${health.label}** · updated <t:${Math.floor(Date.now() / 1000)}:R>\n` +
+      `\`${stats.os.hostname}\` · ${stats.os.distro} ${stats.os.release} (${stats.os.arch})\n` +
+      `${stats.hardware.model} · kernel ${stats.os.kernel}`
     );
 
-  // Use the bot's avatar URL as the thumbnail
   if (botAvatarUrl) {
     embed.setThumbnail(botAvatarUrl);
   }
 
   embed.addFields(
     {
-      name: '⏱️ System Uptime',
-      value: `\`${formatDuration(stats.os.uptimeSeconds)}\`\nBoot: <t:${stats.os.bootTimestamp}:d>`,
+      name: '⏱️ Uptime',
+      value: `\`${formatDuration(stats.os.uptimeSeconds)}\`\nsince <t:${stats.os.bootTimestamp}:d>`,
       inline: true,
     },
     {
-      name: '🤖 Bot Status',
-      value: `Uptime: \`${formatDuration(stats.os.botUptimeSeconds)}\`\nPing: \`${pingDisplay}\``,
+      name: '🤖 Bot',
+      value: `\`${formatDuration(stats.os.botUptimeSeconds)}\`\nping ${pingDisplay}`,
       inline: true,
     },
     {
       name: '⚙️ Processes',
-      value: `Total: \`${stats.processes.total}\`\nActive: \`${stats.processes.running}\``,
+      value: `\`${stats.processes.total}\` total\n${stats.processes.running} running`,
       inline: true,
     },
-    {
-      name: '🔥 CPU Load',
-      value:
-        `**Overall:** ${generateProgressBar(stats.cpu.usagePercent)}` +
-        (coreBarsText ? `\n${coreBarsText}` : ''),
-      inline: false,
-    },
-    {
-      name: '🧠 Memory Utilization (RAM & Swap)',
-      value:
-        `**RAM:** ${generateProgressBar(stats.memory.percent)}\n` +
-        `• **Used:** \`${formatBytes(stats.memory.used)}\` / \`${formatBytes(stats.memory.total)}\` • **Free:** \`${formatBytes(stats.memory.free)}\`\n` +
-        `• **Buffers/Cache:** \`${formatBytes(stats.memory.buffCache)}\` • **Available:** \`${formatBytes(stats.memory.available)}\`\n` +
-        `**Swap:** ${generateProgressBar(stats.memory.swapPercent)} (\`${formatBytes(stats.memory.swapUsed)}\` / \`${formatBytes(stats.memory.swapTotal)}\`)`,
-      inline: false,
-    },
-    {
-      name: '💾 Storage Distribution',
-      value:
-        `${generateProgressBar(stats.disk.percent)}\n` +
-        `• **Used:** \`${formatBytes(stats.disk.used)}\` / \`${formatBytes(stats.disk.total)}\` • **Free:** \`${formatBytes(stats.disk.free)}\``,
-      inline: false,
-    },
-    {
-      name: getPm2FieldTitle(stats.pm2),
-      value: formatPm2Summary(stats.pm2),
-      inline: false,
-    },
-    {
-      name: `🌐 Network Bandwidth (${stats.network.primaryIface})`,
-      value:
-        `• **Transfer Rates:** ⬇️ \`${formatBitrate(stats.network.rxSec)}\` | ⬆️ \`${formatBitrate(stats.network.txSec)}\`\n` +
-        `• **Total Transferred:** ⬇️ \`${formatBytes(stats.network.totalRxBytes)}\` | ⬆️ \`${formatBytes(stats.network.totalTxBytes)}\``,
-      inline: false,
-    },
-    {
-      name: '⚡ System Diagnostics',
-      value:
-        `${health.emoji} **${health.label}** • Refreshed: <t:${Math.floor(Date.now() / 1000)}:R> (<t:${Math.floor(Date.now() / 1000)}:T>)`,
-      inline: false,
-    }
+    { name: '📈 Resources', value: formatResources(stats), inline: false },
+    { name: getPm2FieldTitle(stats.pm2), value: formatPm2Summary(stats.pm2), inline: false }
   );
 
-  embed.setFooter({ text: 'VPS Monitor • Auto-updates every 30s • Real-time metrics' })
-    .setTimestamp();
+  if (stats.databases?.enabled) {
+    embed.addFields({
+      name: getDatabaseFieldTitle(stats.databases),
+      value: formatDatabaseSummary(stats.databases),
+      inline: false,
+    });
+  }
 
-  return embed;
+  embed.addFields({
+    name: `🌐 Network (${stats.network.primaryIface})`,
+    value: formatNetwork(stats.network),
+    inline: false,
+  });
+
+  return embed.setTimestamp();
+}
+
+/**
+ * Builds the primary live VPS monitoring embed.
+ */
+export function buildMonitorEmbed(stats, botPing = null, botAvatarUrl = null) {
+  // The "🖥️ VPS Monitor" title prefix is how old monitor messages are found on restart
+  return buildOverviewEmbed(`🖥️ VPS Monitor • ${stats.serverName}`, stats, botPing, botAvatarUrl)
+    .setFooter({ text: `Auto-updates every ${config.checkInterval}s` });
 }
 
 /**
  * Builds the /status one-off command embed.
  */
 export function buildStatusSnapshotEmbed(stats, botPing = null, botAvatarUrl = null) {
-  const health = getHealthStatus(
-    stats.cpu.usagePercent,
-    stats.memory.percent,
-    stats.disk.percent
-  );
+  return buildOverviewEmbed(`📊 System Snapshot • ${stats.serverName}`, stats, botPing, botAvatarUrl)
+    .setFooter({ text: 'One-time system query' });
+}
 
-  const pingDisplay =
-    botPing !== null && botPing >= 0 ? `${Math.round(botPing)}ms` : 'Healthy';
-
+/**
+ * Builds the /db database list embed.
+ */
+export function buildDatabaseEmbed(serverName, dbData) {
   const embed = new EmbedBuilder()
-    .setTitle(`📊 System Snapshot • ${stats.serverName}`)
-    .setColor(health.color)
-    .setDescription(
-      `📍 **Platform:** \`${stats.os.distro} ${stats.os.release} (${stats.os.arch})\`\n` +
-      `⚙️ **Kernel:** \`${stats.os.kernel}\` • **Hardware:** \`${stats.hardware.model}\`\n` +
-      `⏳ **System Uptime:** \`${formatDuration(stats.os.uptimeSeconds)}\` • 🤖 **Bot Uptime:** \`${formatDuration(stats.os.botUptimeSeconds)}\``
-    );
-
-  if (botAvatarUrl) {
-    embed.setThumbnail(botAvatarUrl);
-  }
-
-  let coreBarsText = '';
-  if (Array.isArray(stats.cpu.perCore) && stats.cpu.perCore.length > 0) {
-    const cores = stats.cpu.perCore.slice(0, 8);
-    coreBarsText = cores
-      .map((load, idx) => `\`Core ${idx}:\` ${generateProgressBar(load, 8)}`)
-      .join('\n');
-  }
-
-  embed.addFields(
-    {
-      name: '🔥 CPU Load',
-      value:
-        `**Overall:** ${generateProgressBar(stats.cpu.usagePercent)}` +
-        (coreBarsText ? `\n${coreBarsText}` : ''),
-      inline: false,
-    },
-    {
-      name: '🧠 Memory (RAM)',
-      value:
-        `${generateProgressBar(stats.memory.percent)}\n` +
-        `Used: **${formatBytes(stats.memory.used)}** / **${formatBytes(stats.memory.total)}**\n` +
-        `Free: **${formatBytes(stats.memory.free)}**`,
-      inline: true,
-    },
-    {
-      name: '💾 Storage',
-      value:
-        `${generateProgressBar(stats.disk.percent)}\n` +
-        `Used: **${formatBytes(stats.disk.used)}** / **${formatBytes(stats.disk.total)}**\n` +
-        `Free: **${formatBytes(stats.disk.free)}**`,
-      inline: true,
-    },
-    {
-      name: getPm2FieldTitle(stats.pm2),
-      value: formatPm2Summary(stats.pm2),
-      inline: false,
-    },
-    {
-      name: '🌐 Network Transfer',
-      value:
-        `Live: ⬇️ **${formatBitrate(stats.network.rxSec)}** | ⬆️ **${formatBitrate(stats.network.txSec)}**\n` +
-        `Total: ⬇️ **${formatBytes(stats.network.totalRxBytes)}** | ⬆️ **${formatBytes(stats.network.totalTxBytes)}**`,
-      inline: false,
-    },
-    {
-      name: '⚡ Status',
-      value: `${health.emoji} **${health.label}** • Ping: \`${pingDisplay}\``,
-      inline: false,
-    }
-  );
-
-  embed.setFooter({ text: 'One-time system query' })
+    .setTitle(`🗄️ Databases: ${serverName}`)
+    .setColor(0x3498db)
     .setTimestamp();
 
-  return embed;
+  if (!dbData?.enabled) {
+    return embed.setDescription('Database monitoring is off. Set `DB_ENGINES` in `.env` to enable it.');
+  }
+
+  const allOnline = dbData.engines.every((e) => e.online);
+  return embed
+    .setColor(allOnline ? 0x2ecc71 : 0xe74c3c)
+    .setDescription(formatDatabaseSummary(dbData, 4096));
 }
 
 /**
@@ -423,47 +462,16 @@ export function buildPm2Embed(serverName, pm2Info) {
   const embedColor =
     offlineCount === 0 ? 0x2ecc71 : onlineCount > 0 ? 0xf1c40f : 0xe74c3c;
 
-  embed
+  const summary = `**${onlineCount}/${processes.length} online**`;
+  const warning = downLine(processes);
+  const intro = warning ? `${summary}\n${warning}` : summary;
+
+  // The command view has more room than the monitor field, so it also shows PM2 ids
+  const rows = sortProcesses(processes).map(
+    (p) => `${String(p.id ?? 0).padStart(2)} ${formatPm2Process(p)}`
+  );
+
+  return embed
     .setColor(embedColor)
-    .setDescription(
-      `**Total Apps:** \`${processes.length}\` • **Online:** \`${onlineCount}\` • **Stopped/Errored:** \`${offlineCount}\``
-    );
-
-  const maxFields = 24;
-  const displayed = processes.slice(0, maxFields);
-
-  for (const p of displayed) {
-    const emoji = getPm2StatusEmoji(p.status);
-    const isOnline = p.status === 'online';
-    const pidText = p.pid ? `pid: ${p.pid}` : 'pid: N/A';
-    const modeText = p.mode ? `• **Mode:** \`${p.mode}\`` : '';
-    const instancesText = p.instances > 1 ? ` (${p.instances} instances)` : '';
-
-    let details = `• **Status:** **${p.status}** ${modeText}${instancesText}\n`;
-    if (isOnline) {
-      details +=
-        `• **CPU:** \`${(p.cpu || 0).toFixed(1)}%\` • **Memory:** \`${formatBytes(p.memory || 0)}\`\n` +
-        `• **Uptime:** \`${formatDuration(p.uptimeSeconds || 0)}\` • **Restarts:** \`${p.restarts || 0}\``;
-    } else {
-      details +=
-        `• **Restarts:** \`${p.restarts || 0}\`\n` +
-        `• **Memory:** \`${formatBytes(p.memory || 0)}\``;
-    }
-
-    embed.addFields({
-      name: `${emoji} ${p.name} (id: ${p.id ?? 0}, ${pidText})`,
-      value: details,
-      inline: false,
-    });
-  }
-
-  if (processes.length > maxFields) {
-    embed.addFields({
-      name: '⚠️ More Processes',
-      value: `*...and ${processes.length - maxFields} more processes not shown.*`,
-      inline: false,
-    });
-  }
-
-  return embed;
+    .setDescription(`${intro}\n${codeTable(`ID ${PM2_HEADER}`, rows, 4096 - intro.length - 1)}`);
 }

@@ -3,6 +3,7 @@ import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
 import si from 'systeminformation';
 import { config } from '../config.js';
+import { getDatabaseStats } from './databaseService.js';
 
 const execAsync = promisify(exec);
 
@@ -13,7 +14,7 @@ let lastNetworkTime = null;
  * Gathers a full snapshot of the VPS hardware and runtime metrics.
  */
 export async function getSystemStats() {
-  const [currentLoad, cpu, mem, fsSize, networkStats, osInfo, time, sys, procs, temp, pm2Data] = await Promise.all([
+  const [currentLoad, cpu, mem, fsSize, networkStats, osInfo, time, sys, procs, temp, pm2Data, databases] = await Promise.all([
     si.currentLoad().catch(() => ({ currentLoad: 0, cpus: [] })),
     si.cpu().catch(() => ({ brand: 'Unknown CPU', cores: 1, physicalCores: 1, speed: 0 })),
     si.mem().catch(() => ({ total: 1, used: 0, active: 0, free: 0, buffcache: 0, cached: 0, buffers: 0, swaptotal: 0, swapused: 0 })),
@@ -25,6 +26,7 @@ export async function getSystemStats() {
     si.processes().catch(() => ({ all: 0, running: 0, blocked: 0 })),
     si.cpuTemperature().catch(() => ({ main: null })),
     getPm2Stats().catch(() => ({ available: false, processes: [] })),
+    getDatabaseStats().catch(() => ({ enabled: false, engines: [] })),
   ]);
 
   // Load averages (Linux 1m, 5m, 15m; on Windows os.loadavg() is [0, 0, 0])
@@ -130,6 +132,7 @@ export async function getSystemStats() {
       blocked: procs.blocked || 0,
     },
     pm2: pm2Data,
+    databases,
     timestamp: Date.now(),
   };
 }

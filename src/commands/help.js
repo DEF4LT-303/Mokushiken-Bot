@@ -24,7 +24,8 @@ export async function execute(interaction) {
           '• `/disk` — View all mounted drives, file systems, and remaining space.\n' +
           '• `/network` — Network adapters, IP addresses, and data transferred.\n' +
           '• `/docker` — List Docker containers, state, and images.\n' +
-          '• `/pm2` — List PM2 processes, CPU, memory, uptime, and restarts.',
+          '• `/pm2` — List PM2 processes, CPU, memory, uptime, and restarts.\n' +
+          '• `/db` — Database status, sizes, and connections.',
         inline: false,
       },
       {

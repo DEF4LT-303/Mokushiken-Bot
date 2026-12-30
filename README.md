@@ -30,6 +30,8 @@ It maintains an auto-refreshing status embed every **30 seconds** in your design
   - `/disk` — Detailed breakdown of all mounted drives and storage partitions.
   - `/network` — Network adapters, local IPs, MAC addresses, and total traffic.
   - `/docker` — Status of Docker containers (running/paused/stopped) and images.
+  - `/pm2` — PM2 process table with CPU, memory, uptime, and restarts.
+  - `/db` — Database status, sizes, and connection counts.
   - `/exec <command>` — Secure shell command execution directly on VPS (Owner-only & opt-in).
   - `/help` — Interactive command documentation.
 
@@ -133,6 +135,45 @@ Logs are also written directly to `./logs/bot.log` and `./logs/error.log`.
 
 ---
 
+## 🗄️ Database Monitoring (Optional)
+
+Shows PostgreSQL, MySQL/MariaDB, MongoDB, and Redis in the live embed, `/status`, and `/db`. Results are cached for 60 seconds.
+
+```env
+DB_ENGINES=postgres,redis
+DB_NAMES=app_db,shop          # Optional: only show these
+POSTGRES_URL=postgres://monitor:password@127.0.0.1:5432/postgres
+REDIS_URL=redis://127.0.0.1:6379
+```
+
+The bot calls `psql`, `mysql`/`mariadb`, `mongosh`, and `redis-cli`, so the client for each listed engine must be installed on the host (also when the database runs in Docker).
+
+> **Visibility:** the live monitor embed lists database names to everyone who can read that channel.
+
+Create a monitoring user that cannot read your data:
+
+```sql
+-- PostgreSQL
+CREATE ROLE monitor LOGIN PASSWORD 'change-me';
+GRANT pg_monitor TO monitor;
+
+-- MySQL / MariaDB
+CREATE USER 'monitor'@'127.0.0.1' IDENTIFIED BY 'change-me';
+GRANT PROCESS, SHOW DATABASES, SHOW VIEW ON *.* TO 'monitor'@'127.0.0.1';
+```
+
+```js
+// MongoDB
+db.getSiblingDB('admin').createUser({ user: 'monitor', pwd: 'change-me', roles: ['clusterMonitor'] });
+```
+
+```
+# Redis 6+
+ACL SETUSER monitor on >change-me +info
+```
+
+---
+
 ## 🚀 GitHub Actions Auto-Deployment
 
 A complete CI/CD workflow is provided in `.github/workflows/deploy.yml`. Whenever you push code to the `main` branch, GitHub Actions will:
@@ -176,6 +217,8 @@ ssh-keygen -t ed25519 -C "github-actions-deploy" -f ~/.ssh/github_deploy_key
 | `/disk` | Displays all mounted filesystems and partition usage | **Server Owner only** | Ephemeral |
 | `/network` | Displays network adapters, IPs, and transfer stats | **Server Owner only** | Ephemeral |
 | `/docker` | Displays Docker containers and status | **Server Owner only** | Ephemeral |
+| `/pm2` | Displays PM2 processes | **Server Owner only** | Ephemeral |
+| `/db` | Displays database status and sizes | **Server Owner only** | Ephemeral |
 | `/ping` | Tests Discord WebSocket, REST API, & VPS internet latency | Everyone | Public |
 | `/invite` | Get an invite link with permissions pre-configured | Everyone | Public |
 | `/help` | Detailed bot guide and command listing | Everyone | Public |

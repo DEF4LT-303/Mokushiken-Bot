@@ -22,6 +22,20 @@ export const config = {
     .map((id) => id.trim())
     .filter(Boolean),
   enableExec: process.env.ENABLE_EXEC === 'true',
+  dbEngines: (process.env.DB_ENGINES || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean),
+  dbNames: (process.env.DB_NAMES || '')
+    .split(',')
+    .map((n) => n.trim())
+    .filter(Boolean),
+  dbUrls: {
+    postgres: process.env.POSTGRES_URL || '',
+    mysql: process.env.MYSQL_URL || '',
+    mongodb: process.env.MONGO_URL || '',
+    redis: process.env.REDIS_URL || '',
+  },
 };
 
 export function validateConfig() {

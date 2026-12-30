@@ -135,6 +135,7 @@ async function runTests() {
     buildNetworkEmbed,
     buildDockerEmbed,
     buildPm2Embed,
+    buildDatabaseEmbed,
     getPm2StatusEmoji,
     formatPm2Process,
     getPm2FieldTitle,
@@ -159,11 +160,11 @@ async function runTests() {
     restarts: 0,
   };
   const onlineLine = formatPm2Process(mockProcOnline, 14);
-  assert.ok(onlineLine.includes('🟢'), 'Online process should have green emoji');
+  assert.ok(onlineLine.startsWith('●'), 'Online process should have filled symbol');
   assert.ok(onlineLine.includes('api-server'), 'Process name should be included');
-  assert.ok(onlineLine.includes('[#0]'), 'Process ID should be included');
-  assert.ok(onlineLine.includes('CPU: `1.2%`'), 'CPU should be formatted');
-  assert.ok(onlineLine.includes('RAM: `128.4 MB`'), 'Memory should be formatted');
+  assert.ok(onlineLine.includes('1%'), 'CPU should be formatted');
+  assert.ok(onlineLine.includes('128M'), 'Memory should be formatted');
+  assert.ok(onlineLine.includes('5d'), 'Uptime should be formatted');
 
   const mockProcStopped = {
     id: 1,
@@ -175,9 +176,9 @@ async function runTests() {
     restarts: 4,
   };
   const stoppedLine = formatPm2Process(mockProcStopped, 14);
-  assert.ok(stoppedLine.includes('🔴'), 'Stopped process should have red emoji');
-  assert.ok(stoppedLine.includes('Status: `stopped`'), 'Status should be stopped');
-  assert.ok(stoppedLine.includes('Restarts: `4`'), 'Restarts count should be shown');
+  assert.ok(stoppedLine.startsWith('○'), 'Stopped process should have hollow symbol');
+  assert.ok(stoppedLine.includes('stopped'), 'Status should be stopped');
+  assert.ok(stoppedLine.endsWith('4'), 'Restarts count should be shown');
 
   const mockPm2Data = {
     available: true,
@@ -201,16 +202,12 @@ async function runTests() {
   assert.strictEqual(monitorEmbed.data.thumbnail.url, 'https://example.com/avatar.png');
   assert.ok(monitorEmbed.data.fields.length >= 6, 'Fields check');
 
-  // Verify CPU field has Overall bar
-  const cpuField = monitorEmbed.data.fields.find((f) => f.name.includes('CPU'));
-  assert.ok(cpuField, 'CPU field must exist');
-  assert.ok(cpuField.value.includes('Overall:'), 'CPU field must contain Overall load bar');
-
-  // Verify Storage field name and value are simplified
-  const storageField = monitorEmbed.data.fields.find((f) => f.name.includes('Storage'));
-  assert.ok(storageField, 'Storage field must exist');
-  assert.strictEqual(storageField.name, '💾 Storage Distribution', 'Storage field name must not contain drive letter');
-  assert.ok(!storageField.value.includes('Filesystem:'), 'Storage field must not contain filesystem line');
+  // Resource meters live in one aligned block
+  const resources = monitorEmbed.data.fields.find((f) => f.name.includes('Resources'));
+  assert.ok(resources, 'Resources field must exist');
+  for (const label of ['CPU', 'RAM', 'DISK']) {
+    assert.ok(resources.value.includes(label), `Resources must show ${label}`);
+  }
 
   // Verify PM2 field in monitor embed with mock data
   const statsWithPm2 = { ...stats, pm2: mockPm2Data };
@@ -246,12 +243,80 @@ async function runTests() {
 
   const pm2Embed = buildPm2Embed(stats.serverName, mockPm2Data);
   assert.ok(pm2Embed.data.title.includes('PM2 Process Manager'), 'PM2 embed check');
-  assert.strictEqual(pm2Embed.data.fields.length, 2, 'PM2 embed should have 2 process fields');
-  assert.ok(pm2Embed.data.description.includes('**Total Apps:** `2`'));
+  assert.ok(pm2Embed.data.description.includes('**1/2 online**'));
+  assert.ok(pm2Embed.data.description.includes('api-server'));
+  assert.ok(pm2Embed.data.description.includes('worker-queue'));
 
   const pm2InactiveEmbed = buildPm2Embed(stats.serverName, { available: false, processes: [] });
   assert.ok(pm2InactiveEmbed.data.description.includes('not installed'));
   console.log('  ✅ EmbedBuilder passed.');
+
+  // Large process lists must stay within Discord's limits
+  const many = Array.from({ length: 200 }, (_, i) => ({
+    ...mockProcOnline,
+    id: i,
+    name: `very-long-process-name-${i}`,
+    status: i % 2 ? 'errored' : 'online',
+  }));
+  const bigData = { available: true, processes: many };
+  assert.ok(formatPm2Summary(bigData).length <= 1024, 'PM2 field must fit');
+  assert.ok(buildPm2Embed('x', bigData).data.description.length <= 4096, 'PM2 embed must fit');
+
+  // 4a. Test Database Service with fake client output (no real servers needed)
+  console.log('\nTesting src/services/databaseService.js...');
+  const { getDatabaseStats } = await import('../src/services/databaseService.js');
+  const calls = [];
+  const fakeRun = async (command, args, env = {}) => {
+    calls.push({ command, args, env });
+    if (command === 'psql') return 'app_db\t1288490188\t4\t16.2 (Ubuntu)\npostgres\t8000000\t0\t16.2\n';
+    if (command === 'mysql') throw Object.assign(new Error('nope'), { code: 'ENOENT' });
+    if (command === 'mariadb') return 'shop\t356515840\t1\t10.11.6-MariaDB\nsys\t16384\t0\t10.11.6\n';
+    if (command === 'mongosh') return '{"version":"7.0.5","clients":6,"databases":[{"name":"logs","size":5000},{"name":"admin","size":10}]}\n';
+    return '# Server\r\nredis_version:7.2.4\r\nused_memory:12582912\r\nconnected_clients:4\r\ndb0:keys=1200,expires=0\r\n';
+  };
+  const dbOptions = {
+    engines: ['postgres', 'mariadb', 'mongodb', 'redis'],
+    names: [],
+    urls: { postgres: 'postgres://mon:p%40ss@127.0.0.1:5432/postgres', redis: 'redis://:secret@127.0.0.1:6379' },
+    run: fakeRun,
+    useCache: false,
+  };
+  const dbData = await getDatabaseStats(dbOptions);
+  const [pg, maria, mongo, redis] = dbData.engines;
+  assert.deepStrictEqual(pg.databases, [{ name: 'app_db', size: 1288490188, connections: 4 }]);
+  assert.strictEqual(pg.version, '16.2');
+  assert.strictEqual(maria.databases[0].name, 'shop');
+  assert.strictEqual(maria.databases.length, 1, 'System schemas are hidden');
+  assert.strictEqual(mongo.databases.length, 1);
+  assert.strictEqual(redis.keys, 1200);
+  assert.strictEqual(calls.find((c) => c.command === 'psql').env.PGPASSWORD, 'p@ss');
+  assert.ok(calls.every((c) => !c.args.join(' ').match(/secret|p@ss|p%40ss/)), 'Passwords must not be in argv');
+
+  const filtered = await getDatabaseStats({ ...dbOptions, engines: ['postgres'], names: ['postgres'] });
+  assert.deepStrictEqual(filtered.engines[0].databases.map((d) => d.name), ['postgres']);
+
+  const failed = await getDatabaseStats({
+    ...dbOptions,
+    engines: ['redis'],
+    run: async () => 'NOAUTH Authentication required.\n',
+  });
+  assert.strictEqual(failed.engines[0].online, false);
+  assert.strictEqual(failed.engines[0].error, 'login failed');
+
+  assert.strictEqual((await getDatabaseStats({ engines: [] })).enabled, false);
+
+  const withDb = buildMonitorEmbed({ ...statsWithPm2, databases: dbData }, 42);
+  const dbField = withDb.data.fields.find((f) => f.name.includes('Databases'));
+  assert.strictEqual(dbField.name, '🗄️ Databases (4/4 Online)');
+  assert.ok(dbField.value.includes('app_db') && dbField.value.length <= 1024);
+  assert.ok(buildDatabaseEmbed('x', dbData).data.description.includes('shop'));
+  console.log('  ✅ Database service passed.');
+
+  if (process.env.PREVIEW) {
+    console.log(JSON.stringify(withDb.data.fields.map((f) => [f.name, f.value])));
+    console.log(withDb.data.description);
+    for (const f of withDb.data.fields) console.log(`\n## ${f.name}\n${f.value}`);
+  }
 
   // 4b. Test Presence Function
   console.log('\nTesting updateBotPresence in src/services/monitorService.js...');
